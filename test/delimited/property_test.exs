@@ -45,6 +45,21 @@ defmodule Delimited.PropertyTest do
     end
   end
 
+  property "leading binary fragments parse the same however the input is sliced" do
+    check all(fragment <- binary(max_length: 8), size <- integer(1..8)) do
+      dialect = Dialect.new!()
+      input = fragment <> "value\n"
+
+      slices =
+        input
+        |> :binary.bin_to_list()
+        |> Enum.chunk_every(size)
+        |> Enum.map(&:binary.list_to_bin/1)
+
+      assert parser_results(slices, dialect) == parser_results([input], dialect)
+    end
+  end
+
   property "every schema value survives being written and read back" do
     check all(employees <- list_of(employee(), max_length: 10)) do
       encoded =
@@ -263,4 +278,6 @@ defmodule Delimited.PropertyTest do
     |> Parser.stream(dialect)
     |> Enum.map(fn {:ok, {_line, cells}} -> cells end)
   end
+
+  defp parser_results(slices, dialect), do: slices |> Parser.stream(dialect) |> Enum.to_list()
 end

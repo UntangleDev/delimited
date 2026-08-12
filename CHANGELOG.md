@@ -4,6 +4,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+- Preserve a one- or two-byte prefix of the UTF-8 byte order mark when the input
+  ends before the mark is complete. The delimited parser now reads those bytes
+  as field data instead of discarding them.
+
 ## 0.4.0
 
 ### Breaking

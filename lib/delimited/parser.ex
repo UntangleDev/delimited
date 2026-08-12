@@ -275,6 +275,13 @@ defmodule Delimited.Parser do
     }
   end
 
+  # If the input ends before a possible byte order mark is complete, the bytes
+  # are field data. The delimited layout does not validate UTF-8, so it must not
+  # discard these bytes.
+  defp flush_carry(%{bom_pending?: true, carry: carry} = parser) when carry != "" do
+    append(%{parser | carry: "", bom_pending?: false}, carry)
+  end
+
   # A carriage return held back at the end of a slice turned out to be data,
   # because no line feed followed it before the input ended.
   defp flush_carry(%{carry: "\r"} = parser), do: append(%{parser | carry: ""}, "\r")

@@ -168,6 +168,16 @@ defmodule Delimited.ParserTest do
       assert rows(<<0xEF, 0xBB, 0xBF>> <> "a,b\n") == [["a", "b"]]
     end
 
+    test "keeps an incomplete leading byte order mark as field data" do
+      assert rows(<<0xEF>>) == [[<<0xEF>>]]
+      assert rows(<<0xEF, 0xBB>>) == [[<<0xEF, 0xBB>>]]
+    end
+
+    test "keeps a leading sequence that is not a byte order mark" do
+      assert rows(<<0xEF, ?x>>) == [[<<0xEF, ?x>>]]
+      assert rows(<<0xEF, 0xBB, ?x>>) == [[<<0xEF, 0xBB, ?x>>]]
+    end
+
     test "keeps a byte order mark that is not leading" do
       assert rows("a\n" <> <<0xEF, 0xBB, 0xBF>> <> "b\n") == [
                ["a"],
@@ -175,8 +185,13 @@ defmodule Delimited.ParserTest do
              ]
     end
 
-    test "strips a byte order mark split across slices" do
-      assert rows_in_slices([<<0xEF>>, <<0xBB, 0xBF>>, "a,b\n"]) == [["a", "b"]]
+    test "strips a byte order mark however the input is sliced" do
+      input = <<0xEF, 0xBB, 0xBF>> <> "a,b\n"
+
+      for size <- 1..byte_size(input) do
+        assert rows_in_slices(slice(input, size)) == [["a", "b"]],
+               "differs when sliced every #{size} bytes"
+      end
     end
   end
 
