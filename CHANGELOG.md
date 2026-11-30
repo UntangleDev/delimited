@@ -4,10 +4,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
-- Preserve a one- or two-byte prefix of the UTF-8 byte order mark when the input
-  ends before the mark is complete. The delimited parser now reads those bytes
-  as field data instead of discarding them, and the fixed-width framer frames
-  them under short fixed record lengths instead of reporting `:record_too_short`.
+## 0.5.0
+
+### Breaking
+
 - Reject duplicate terms, duplicate file spellings, and `nil` terms when
   compiling an `{:enum, values}` type so every enumeration is injective in both
   directions.
@@ -20,15 +20,24 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Reject empty `:format` lists, non-binary formats, trailing `%`, and duplicate
   temporal components at compile time. Require exact digit counts for `%Y`,
   `%y`, `%M`, `%S`, and numeric directives adjacent without a separator.
+- Refuse line-framed fixed-width values and headers that contain a line feed,
+  end a record with a carriage return, or start a record with the declared
+  comment byte.
+- Reject non-finite `Decimal` values (`NaN`, `Infinity`) in `Type.dump/3` as
+  `:dump_failed` rather than returning text that fails write-time read-back.
+
+### Other changes
+
+- Preserve a one- or two-byte prefix of the UTF-8 byte order mark when the input
+  ends before the mark is complete. The delimited parser now reads those bytes
+  as field data instead of discarding them, and the fixed-width framer frames
+  them under short fixed record lengths instead of reporting `:record_too_short`.
 - Import `field/1` inside `delimited_schema` so omitting the type defaults to
   `:string` as documented.
-- Reject non-finite `Decimal` values (`NaN`, `Infinity`) in `Type.dump/3` as
-  `:dump_failed` and correct the `:utc_datetime` error description to state that
-  an offset is required.
+- Correct the `:utc_datetime` error description to state that an offset is
+  required.
 - Quote column 1 in delimited output when it starts with the declared comment
-  byte, anchor formula-escaping numeric checks with `\A...\z`, and refuse
-  line-framed fixed-width values that contain a line feed, end a record with a
-  carriage return, or start a record with the declared comment byte.
+  byte, and anchor formula-escaping numeric checks with `\A...\z`.
 - Allow optional embedded groups to read and write `nil` even when the embedded
   schema declares `required: true` fields; enforce child requirements only when
   the group is present.
