@@ -173,10 +173,10 @@ them.
 
 ### Documentation
 
-Use the `forensic-plain-english` skill when writing or revising README files,
-guides, moduledocs, function documentation, operator-facing messages, and source
-comments. Preserve every supported fact, distinction, and qualification. State
-what the source does not establish instead of inventing detail.
+Use ASD-STE100 Simplified Technical English (STE) when writing or revising README 
+files, guides, moduledocs, function documentation, operator-facing messages, and 
+source comments. Preserve every supported fact, distinction, and qualification. 
+State what the source does not establish instead of inventing detail.
 
 Write for a reader at the call site who has not seen the implementation. The
 reader can see what a line does. Document what the code is for, what it refuses
