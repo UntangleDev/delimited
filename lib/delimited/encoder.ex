@@ -14,7 +14,7 @@ defmodule Delimited.Encoder do
   # formula. `Delimited.Dialect` documents the option's limits.
   @formula_leaders [?=, ?+, ?-, ?@, ?\t, ?\r]
 
-  @numeric ~r/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/
+  @numeric ~r/\A[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\z/
 
   @doc """
   Encodes one row, including its line break.
@@ -23,17 +23,44 @@ defmodule Delimited.Encoder do
   def row(cells, %Dialect{} = dialect) do
     encoded =
       cells
-      |> Enum.map(&cell(&1, dialect))
+      |> encode_cells(dialect)
       |> lone_empty_cell(dialect)
       |> Enum.intersperse(<<dialect.delimiter>>)
 
     [encoded, dialect.newline]
   end
 
+  defp encode_cells([], _dialect), do: []
+
+  defp encode_cells([first | rest], dialect) do
+    [first_cell(first, dialect) | Enum.map(rest, &cell(&1, dialect))]
+  end
+
   # A one-column row holding no value would otherwise be written as an empty
   # line, which reads back as no row at all. Quoting it keeps the row.
   defp lone_empty_cell([""], dialect), do: [enclose("", dialect)]
   defp lone_empty_cell(cells, _dialect), do: cells
+
+  # A row whose first cell starts with the declared comment byte would be
+  # discarded as a comment on read-back unless quoted.
+  defp first_cell(value, dialect) do
+    text =
+      value
+      |> IO.iodata_to_binary()
+      |> escape_formula(dialect)
+
+    if starts_with_comment?(text, dialect) do
+      enclose(text, dialect)
+    else
+      quote_cell(text, dialect)
+    end
+  end
+
+  defp starts_with_comment?(<<comment, _rest::binary>>, %{comment: comment})
+       when is_integer(comment),
+       do: true
+
+  defp starts_with_comment?(_text, _dialect), do: false
 
   defp cell(value, dialect) do
     value

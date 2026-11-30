@@ -67,6 +67,63 @@ defmodule Delimited.DialectTest do
       end
     end
 
+    test "refuses negative integer byte options" do
+      for key <- [:delimiter, :quote_char, :comment] do
+        assert_raise ArgumentError, ~r/single ASCII character/, fn ->
+          Dialect.new!([{key, -1}])
+        end
+      end
+    end
+
+    test "refuses a comment equal to the delimiter or quote character" do
+      assert_raise ArgumentError, ~r/comment character and the delimiter/, fn ->
+        Dialect.new!(comment: ",")
+      end
+
+      assert_raise ArgumentError, ~r/comment character and the quote character/, fn ->
+        Dialect.new!(comment: "\"")
+      end
+    end
+
+    test "refuses layout-inapplicable dialect options" do
+      assert_raise ArgumentError, ~r/:record_length option applies only under/, fn ->
+        Dialect.new!(record_length: 10)
+      end
+
+      assert_raise ArgumentError, ~r/:record_length option applies only under/, fn ->
+        Dialect.new!(:fixed, record_length: 10) |> Dialect.merge!(:csv)
+      end
+
+      for {key, value} <- [
+            delimiter: "|",
+            quote_char: "'",
+            quoting: :always,
+            escape_formulas: true,
+            on_missing_header: :ignore,
+            on_extra_header: :error
+          ] do
+        assert_raise ArgumentError, ~r/applies only under `layout: :delimited`/, fn ->
+          Dialect.new!(:fixed, [{key, value}])
+        end
+      end
+
+      for {key, value} <- [comment: "#", skip_blank_lines: false, newline: "\r\n"] do
+        assert_raise ArgumentError, ~r/`record_length: :line`/, fn ->
+          Dialect.new!(:fixed, [{:record_length, 10}, {key, value}])
+        end
+      end
+    end
+
+    test "refuses non-keyword options" do
+      assert_raise ArgumentError, ~r/format name or a keyword list/, fn ->
+        Dialect.new!(%{delimiter: ","})
+      end
+
+      assert_raise ArgumentError, ~r/keyword list/, fn ->
+        Dialect.new!([:not_a_pair])
+      end
+    end
+
     test "refuses an option of the wrong type" do
       assert_raise ArgumentError, ~r/must be true or false/, fn -> Dialect.new!(headers: :yes) end
       assert_raise ArgumentError, ~r/must be one of/, fn -> Dialect.new!(newline: "\r") end

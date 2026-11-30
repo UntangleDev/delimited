@@ -6,7 +6,39 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - Preserve a one- or two-byte prefix of the UTF-8 byte order mark when the input
   ends before the mark is complete. The delimited parser now reads those bytes
-  as field data instead of discarding them.
+  as field data instead of discarding them, and the fixed-width framer frames
+  them under short fixed record lengths instead of reporting `:record_too_short`.
+- Reject duplicate terms, duplicate file spellings, and `nil` terms when
+  compiling an `{:enum, values}` type so every enumeration is injective in both
+  directions.
+- Return `:missing_header_row` when `headers: true` and the input ends while
+  `skip_rows` still has rows to discard, under both delimited and fixed layouts.
+- Reject negative byte options, comment bytes equal to the delimiter or quote
+  character, layout-inapplicable dialect and embed options, non-boolean embed
+  `:required` values, invalid embed `:at` or `:prefix` values, `nil` embed
+  names, and non-atom schemas with `ArgumentError`.
+- Reject empty `:format` lists, non-binary formats, trailing `%`, and duplicate
+  temporal components at compile time. Require exact digit counts for `%Y`,
+  `%y`, `%M`, `%S`, and numeric directives adjacent without a separator.
+- Import `field/1` inside `delimited_schema` so omitting the type defaults to
+  `:string` as documented.
+- Reject non-finite `Decimal` values (`NaN`, `Infinity`) in `Type.dump/3` as
+  `:dump_failed` and correct the `:utc_datetime` error description to state that
+  an offset is required.
+- Quote column 1 in delimited output when it starts with the declared comment
+  byte, anchor formula-escaping numeric checks with `\A...\z`, and refuse
+  line-framed fixed-width values that contain a line feed, end a record with a
+  carriage return, or start a record with the declared comment byte.
+- Allow optional embedded groups to read and write `nil` even when the embedded
+  schema declares `required: true` fields; enforce child requirements only when
+  the group is present.
+- Populate `:schema` on parse and framing errors, `:path` on errors returned by
+  `write/4`, `:schema` and `:line` on prelude errors, `:column` on field write
+  errors, and `:dump_failed` on the embed field when an embedded value is not a
+  map or `nil`. Return `:io_error` with `operation: :read` from `read/3` when
+  reading from an open file fails.
+- Copy retained fixed-width string slices so returned structs do not pin raw
+  input chunks in memory.
 
 ## 0.4.0
 

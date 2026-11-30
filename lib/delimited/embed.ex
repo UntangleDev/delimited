@@ -33,16 +33,23 @@ defmodule Delimited.Embed do
 
   @options [:prefix, :at, :count, :stride, :required]
 
+  @allowed_options %{
+    {:one, :delimited} => [:prefix, :required],
+    {:many, :delimited} => [:prefix, :count, :required],
+    {:one, :fixed} => [:at, :required],
+    {:many, :fixed} => [:at, :count, :stride, :required]
+  }
+
   @doc """
   Expands one declared embed into a node of the parent's shape.
   """
   @spec expand!(module(), :one | :many, atom(), module(), keyword(), Dialect.t()) :: element()
   def expand!(parent, kind, name, embedded, opts, %Dialect{} = dialect) do
-    check_options!(parent, name, opts)
+    check_options!(parent, kind, name, opts, dialect)
     check_embeddable!(parent, name, embedded, dialect)
 
     shape = embedded.__delimited__(:shape)
-    required? = Keyword.get(opts, :required, false)
+    required? = required!(parent, name, opts)
 
     case kind do
       :one -> {:one, name, embedded, required?, place(parent, name, shape, opts, dialect, 1)}
@@ -62,18 +69,25 @@ defmodule Delimited.Embed do
     end)
   end
 
-  @doc """
-  Builds a row from the values its fields cast to, in the order they were read.
+  @typedoc "The per-field read result passed into `build/4`."
+  @type outcome ::
+          {:ok, term()}
+          | {:absent, term(), Error.t() | nil}
+          | {:error, Error.t()}
 
-  An embed whose every value is absent is itself absent, recursively, because
+  @doc """
+  Builds a row from the per-field read outcomes, in the order they were read.
+
+  An embed whose every column is absent is itself absent, recursively, because
   a group of empty columns is how a file says a group is not there. A field's
-  `:default` counts as a value, so a default inside an embed keeps that embed
-  present.
+  non-nil `:default` counts as a value, so a non-nil default inside an embed
+  keeps that embed present. Child `required: true` errors apply only when the
+  enclosing embed is present.
   """
-  @spec build([element()], [term()], module(), pos_integer()) ::
+  @spec build([element()], [outcome()], module(), pos_integer()) ::
           {:ok, struct()} | {:error, [Error.t()]}
-  def build(shape, values, schema, line) do
-    {pairs, _rest, errors, _empty?} = assemble(shape, values, line, [])
+  def build(shape, outcomes, schema, line) do
+    {pairs, _rest, errors, _present?} = assemble(shape, outcomes, schema, line, [])
 
     case errors do
       [] -> {:ok, struct!(schema, pairs)}
@@ -81,60 +95,105 @@ defmodule Delimited.Embed do
     end
   end
 
-  defp assemble(shape, values, line, errors) do
-    Enum.reduce(shape, {[], values, errors, true}, &assemble_one(&1, &2, line))
+  defp assemble(shape, outcomes, schema, line, errors) do
+    Enum.reduce(shape, {[], outcomes, errors, false}, &assemble_one(&1, &2, schema, line))
   end
 
-  defp assemble_one({:field, field}, {pairs, [value | rest], errors, empty?}, _line) do
-    {[{field.name, value} | pairs], rest, errors, empty? and is_nil(value)}
+  defp assemble_one(
+         {:field, field},
+         {pairs, [{:ok, value} | rest], errors, present?},
+         _schema,
+         _line
+       ) do
+    {[{field.name, value} | pairs], rest, errors, present? or not is_nil(value)}
+  end
+
+  defp assemble_one(
+         {:field, field},
+         {pairs, [{:absent, default, nil} | rest], errors, present?},
+         _schema,
+         _line
+       ) do
+    {[{field.name, default} | pairs], rest, errors, present? or not is_nil(default)}
+  end
+
+  defp assemble_one(
+         {:field, field},
+         {pairs, [{:absent, default, %Error{} = error} | rest], errors, present?},
+         _schema,
+         _line
+       ) do
+    {[{field.name, default} | pairs], rest, [error | errors], present?}
+  end
+
+  defp assemble_one(
+         {:field, field},
+         {pairs, [{:error, %Error{} = error} | rest], errors, _present?},
+         _schema,
+         _line
+       ) do
+    {[{field.name, nil} | pairs], rest, [error | errors], true}
   end
 
   defp assemble_one(
          {:one, name, module, required?, children},
-         {pairs, values, errors, empty?},
+         {pairs, outcomes, errors, present?},
+         schema,
          line
        ) do
-    {value, rest, errors} = embedded(children, module, values, errors, name, required?, line)
+    {value, rest, child_errors, child_present?} =
+      embedded(children, module, outcomes, schema, name, required?, line)
 
-    {[{name, value} | pairs], rest, errors, empty? and is_nil(value)}
+    {[{name, value} | pairs], rest, child_errors ++ errors, present? or child_present?}
   end
 
   defp assemble_one(
          {:many, name, module, required?, groups},
-         {pairs, values, errors, empty?},
+         {pairs, outcomes, errors, present?},
+         schema,
          line
        ) do
-    {copies, rest, errors} =
-      Enum.reduce(groups, {[], values, errors}, fn children, {copies, unread, errors} ->
-        {value, rest, errors} = embedded(children, module, unread, errors, name, required?, line)
+    {copies, rest, errors, any_present?} =
+      Enum.reduce(groups, {[], outcomes, errors, false}, fn children,
+                                                            {copies, unread, acc_errors, any?} ->
+        {value, next, child_errors, child_present?} =
+          embedded(children, module, unread, schema, name, required?, line)
 
-        {[value | copies], rest, errors}
+        {[value | copies], next, child_errors ++ acc_errors, any? or child_present?}
       end)
 
-    copies = Enum.reverse(copies)
-
-    {[{name, copies} | pairs], rest, errors, empty? and Enum.all?(copies, &is_nil/1)}
+    {[{name, Enum.reverse(copies)} | pairs], rest, errors, present? or any_present?}
   end
 
-  defp embedded(children, module, values, errors, name, required?, line) do
-    {pairs, rest, errors, empty?} = assemble(children, values, line, errors)
-    value = if empty?, do: nil, else: struct!(module, pairs)
+  defp embedded(children, module, outcomes, schema, name, required?, line) do
+    {pairs, rest, child_errors, present?} = assemble(children, outcomes, schema, line, [])
 
-    {value, rest, required_error(value, errors, name, required?, line)}
+    if present? do
+      value = if child_errors == [], do: struct!(module, pairs), else: nil
+      {value, rest, child_errors, true}
+    else
+      # When every leaf in the embed is absent, child :required_field_missing
+      # errors belong to an absent group and are discarded.
+      {nil, rest, required_errors(schema, name, required?, line), false}
+    end
   end
 
-  defp required_error(nil, errors, name, true, line),
-    do: [Error.new(:required_field_missing, field: name, line: line) | errors]
+  defp required_errors(schema, name, true, line),
+    do: [Error.new(:required_field_missing, schema: schema, field: name, line: line)]
 
-  defp required_error(_value, errors, _name, _required?, _line), do: errors
+  defp required_errors(_schema, _name, false, _line), do: []
 
   @doc """
   Takes the values a row holds, in the order the file wants them.
 
   An embed that is `nil` writes its columns blank, which is the counterpart of
-  reading a blank group as `nil`.
+  reading a blank group as `nil`. Values belonging to an absent embed are
+  returned as `{field, :absent_embed, true}` so the writer skips child
+  `required: true` checks while still checking that blank cells read back as
+  absent.
   """
-  @spec values([element()], term()) :: {:ok, [{Field.t(), term()}]} | {:error, Error.t()}
+  @spec values([element()], term()) ::
+          {:ok, [{Field.t(), term(), boolean()}]} | {:error, Error.t()}
   def values(shape, row) do
     case collect(shape, row, []) do
       %Error{} = error -> {:error, error}
@@ -151,43 +210,80 @@ defmodule Delimited.Embed do
     end)
   end
 
+  defp take({:field, field}, :absent, pairs), do: [{field, nil, true} | pairs]
+
   defp take({:field, field}, row, pairs) do
     case fetch(row, field.name) do
-      {:ok, value} -> [{field, value} | pairs]
+      {:ok, value} -> [{field, value, false} | pairs]
       :error -> Error.new(:missing_value, field: field.name)
     end
   end
 
-  defp take({:one, name, _module, required?, children}, row, pairs) do
+  defp take({:one, _name, _module, _required?, children}, :absent, pairs) do
+    collect(children, :absent, pairs)
+  end
+
+  defp take({:one, name, module, required?, children}, row, pairs) do
     case fetch(row, name) do
-      {:ok, nil} when required? -> Error.new(:required_field_missing, field: name)
-      {:ok, nil} -> collect(children, :absent, pairs)
-      {:ok, embedded} -> collect(children, embedded, pairs)
-      :error -> Error.new(:missing_value, field: name)
+      {:ok, nil} when required? ->
+        Error.new(:required_field_missing, field: name)
+
+      {:ok, nil} ->
+        collect(children, :absent, pairs)
+
+      {:ok, embedded} when is_map(embedded) ->
+        collect(children, embedded, pairs)
+
+      {:ok, other} ->
+        Error.new(:dump_failed,
+          field: name,
+          value: other,
+          detail: "a #{inspect(module)} struct or a map with the same keys"
+        )
+
+      :error ->
+        Error.new(:missing_value, field: name)
     end
   end
 
-  defp take({:many, name, _module, required?, groups}, row, pairs) do
+  defp take({:many, _name, _module, _required?, groups}, :absent, pairs) do
+    Enum.reduce(groups, pairs, fn children, acc -> collect(children, :absent, acc) end)
+  end
+
+  defp take({:many, name, module, required?, groups}, row, pairs) do
     with {:ok, copies} <- fetch(row, name),
          {:ok, copies} <- fit(copies, length(groups), name) do
       groups
       |> Enum.zip(copies)
-      |> Enum.reduce_while(pairs, &take_copy(&1, &2, name, required?))
+      |> Enum.reduce_while(pairs, &take_copy(&1, &2, name, module, required?))
     else
       :error -> Error.new(:missing_value, field: name)
       %Error{} = error -> error
     end
   end
 
-  defp take_copy({_children, nil}, _pairs, name, true) do
+  defp take_copy({_children, nil}, _pairs, name, _module, true) do
     {:halt, Error.new(:required_field_missing, field: name)}
   end
 
-  defp take_copy({children, copy}, pairs, _name, _required?) do
-    case collect(children, copy || :absent, pairs) do
+  defp take_copy({children, nil}, pairs, _name, _module, false) do
+    {:cont, collect(children, :absent, pairs)}
+  end
+
+  defp take_copy({children, copy}, pairs, _name, _module, _required?) when is_map(copy) do
+    case collect(children, copy, pairs) do
       %Error{} = error -> {:halt, error}
       pairs -> {:cont, pairs}
     end
+  end
+
+  defp take_copy({_children, other}, _pairs, name, module, _required?) do
+    {:halt,
+     Error.new(:dump_failed,
+       field: name,
+       value: other,
+       detail: "a #{inspect(module)} struct or a map with the same keys"
+     )}
   end
 
   # A row may hold fewer copies than the file has room for, and the rest are
@@ -211,14 +307,13 @@ defmodule Delimited.Embed do
         detail: "a list of at most #{count} rows"
       )
 
-  defp fetch(:absent, _name), do: {:ok, nil}
   defp fetch(row, name) when is_map(row), do: Map.fetch(row, name)
   defp fetch(_row, _name), do: :error
 
   defp groups(parent, name, shape, opts, dialect) do
     count = count!(parent, name, opts)
     stride = stride!(parent, name, shape, opts, dialect)
-    origin = Keyword.get(opts, :at, 1)
+    origin = origin!(parent, name, opts, dialect)
 
     check_numbered_prefix!(parent, name, opts, count, dialect)
 
@@ -234,13 +329,7 @@ defmodule Delimited.Embed do
   # headers; under the fixed layout there are no headers to prefix, so it is
   # told apart by where its bytes start.
   defp place(parent, name, shape, opts, %{layout: :fixed} = dialect, _index) do
-    offset = Keyword.get(opts, :at, 1) - 1
-
-    if offset < 0 do
-      raise ArgumentError,
-            "the :at of embed #{inspect(name)} in #{inspect(parent)} must be a positive " <>
-              "starting position, counted the way a field's is."
-    end
+    offset = at!(parent, name, opts) - 1
 
     map_fields(shape, dialect, &shift(&1, offset))
   end
@@ -249,6 +338,34 @@ defmodule Delimited.Embed do
     prefix = prefix!(parent, name, opts, index)
 
     map_fields(shape, dialect, &prepend(&1, prefix))
+  end
+
+  defp origin!(_parent, _name, _opts, %{layout: :delimited}), do: 1
+  defp origin!(parent, name, opts, %{layout: :fixed}), do: at!(parent, name, opts)
+
+  defp at!(parent, name, opts) do
+    case Keyword.get(opts, :at, 1) do
+      position when is_integer(position) and position >= 1 ->
+        position
+
+      other ->
+        raise ArgumentError,
+              "the :at of embed #{inspect(name)} in #{inspect(parent)} must be a positive " <>
+                "starting byte position, counted the way a field's is, got: #{inspect(other)}. " <>
+                "Pass a 1-based integer such as `at: 2`."
+    end
+  end
+
+  defp required!(parent, name, opts) do
+    case Keyword.get(opts, :required, false) do
+      value when is_boolean(value) ->
+        value
+
+      other ->
+        raise ArgumentError,
+              "the :required of embed #{inspect(name)} in #{inspect(parent)} must be true " <>
+                "or false, got: #{inspect(other)}."
+    end
   end
 
   defp map_fields(shape, dialect, function) do
@@ -270,8 +387,22 @@ defmodule Delimited.Embed do
 
   # A repeated group needs a different prefix per copy, or its columns would all
   # claim the same name.
-  defp prefix!(_parent, _name, opts, index) do
-    opts |> Keyword.get(:prefix, "") |> String.replace("{n}", Integer.to_string(index))
+  defp prefix!(parent, name, opts, index) do
+    opts
+    |> raw_prefix!(parent, name)
+    |> String.replace("{n}", Integer.to_string(index))
+  end
+
+  defp raw_prefix!(opts, parent, name) do
+    case Keyword.get(opts, :prefix, "") do
+      prefix when is_binary(prefix) ->
+        prefix
+
+      other ->
+        raise ArgumentError,
+              "the :prefix of embed #{inspect(name)} in #{inspect(parent)} must be a string, " <>
+                "got: #{inspect(other)}."
+    end
   end
 
   # Every copy needs a header of its own, so a repeated group's prefix has to
@@ -280,7 +411,7 @@ defmodule Delimited.Embed do
   defp check_numbered_prefix!(_parent, _name, _opts, _count, %{layout: :fixed}), do: :ok
 
   defp check_numbered_prefix!(parent, name, opts, _count, _dialect) do
-    prefix = Keyword.get(opts, :prefix, "")
+    prefix = raw_prefix!(opts, parent, name)
 
     if String.contains?(prefix, "{n}") do
       :ok
@@ -326,18 +457,46 @@ defmodule Delimited.Embed do
     shape |> flatten() |> Enum.map(&Field.ends_at/1) |> Enum.max()
   end
 
-  defp check_options!(parent, name, opts) do
-    case Enum.reject(Keyword.keys(opts), &(&1 in @options)) do
+  defp check_options!(parent, kind, name, opts, dialect) do
+    if not Keyword.keyword?(opts) do
+      raise ArgumentError,
+            "expected options for embed #{inspect(name)} in #{inspect(parent)} to be a " <>
+              "keyword list, got: #{inspect(opts)}."
+    end
+
+    allowed = Map.fetch!(@allowed_options, {kind, dialect.layout})
+    keys = Keyword.keys(opts)
+
+    case Enum.reject(keys, &(&1 in @options)) do
       [] ->
-        :ok
+        check_applicable_options!(parent, kind, name, keys, allowed, dialect.layout)
 
       unknown ->
         raise ArgumentError,
               "unknown option#{if length(unknown) > 1, do: "s"} " <>
                 "#{Enum.map_join(unknown, ", ", &inspect/1)} on embed #{inspect(name)} in " <>
-                "#{inspect(parent)}. The options are #{inspect(@options)}."
+                "#{inspect(parent)}. The options for #{embed_macro(kind)} under " <>
+                "#{inspect(dialect.layout)} are #{inspect(allowed)}."
     end
   end
+
+  defp check_applicable_options!(parent, kind, name, keys, allowed, layout) do
+    case Enum.reject(keys, &(&1 in allowed)) do
+      [] ->
+        :ok
+
+      inapplicable ->
+        raise ArgumentError,
+              "option#{if length(inapplicable) > 1, do: "s"} " <>
+                "#{Enum.map_join(inapplicable, ", ", &inspect/1)} cannot be used on " <>
+                "#{embed_macro(kind)} #{inspect(name)} in #{inspect(parent)} under layout " <>
+                "#{inspect(layout)}. Allowed options here are #{inspect(allowed)}. Drop the " <>
+                "option or use the matching embed kind and layout."
+    end
+  end
+
+  defp embed_macro(:one), do: "embeds_one"
+  defp embed_macro(:many), do: "embeds_many"
 
   defp check_embeddable!(parent, name, embedded, dialect) do
     Code.ensure_compiled!(embedded)

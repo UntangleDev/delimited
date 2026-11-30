@@ -81,8 +81,10 @@ defmodule Delimited.FixedTest do
       assert records("a#b\n", comment: "#") == ["a#b"]
     end
 
-    test "does not comment a fixed-length block, which has no lines" do
-      assert records("#a#b", record_length: 2, comment: "#") == ["#a", "#b"]
+    test "refuses a comment on a fixed-length block, which has no lines" do
+      assert_raise ArgumentError, ~r/cannot be used with a fixed `:record_length`/, fn ->
+        Dialect.new!(:fixed, record_length: 2, comment: "#")
+      end
     end
   end
 
@@ -97,6 +99,18 @@ defmodule Delimited.FixedTest do
 
     test "keeps a byte order mark that is not leading" do
       assert records("a\n" <> <<0xEF, 0xBB, 0xBF>> <> "b\n") == ["a", <<0xEF, 0xBB, 0xBF>> <> "b"]
+    end
+
+    test "frames incomplete leading byte order mark prefixes under short fixed record lengths" do
+      assert records(<<0xEF>>, record_length: 1) == [<<0xEF>>]
+      assert records(<<0xEF, 0xBB>>, record_length: 1) == [<<0xEF>>, <<0xBB>>]
+      assert records(<<0xEF, 0xBB>>, record_length: 2) == [<<0xEF, 0xBB>>]
+
+      assert [{:error, %Error{reason: :record_too_short, line: 1, detail: {2, 1}}}] =
+               framed([<<0xEF>>], record_length: 2)
+
+      assert [{:error, %Error{reason: :record_too_short, line: 1, detail: {3, 2}}}] =
+               framed([<<0xEF>>, <<0xBB>>], record_length: 3)
     end
   end
 

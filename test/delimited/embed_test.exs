@@ -134,6 +134,22 @@ defmodule Delimited.EmbedTest do
         encode([%{id: 1, billing: nil, lines: []}])
       end
     end
+
+    test "refuses a non-map value for an embed with :dump_failed on the embed" do
+      error =
+        assert_raise Error, fn ->
+          encode([%Order{id: 1, billing: "1 High St"}])
+        end
+
+      assert %Error{reason: :dump_failed, field: :billing, value: "1 High St"} = error
+
+      many_error =
+        assert_raise Error, fn ->
+          encode([%Order{id: 1, lines: ["not a map"]}])
+        end
+
+      assert %Error{reason: :dump_failed, field: :lines, value: "not a map"} = many_error
+    end
   end
 
   describe "a round trip" do
@@ -253,6 +269,97 @@ defmodule Delimited.EmbedTest do
       assert error.field == :billing
       assert error.line == 2
     end
+
+    test "allows an optional embed to be nil even when its child schema has required fields" do
+      defmodule RequiredAddress do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema do
+          field :street, :string, required: true
+          field :city, :string
+        end
+      end
+
+      defmodule OptionalShippingOrder do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema do
+          field :id, :integer
+          embeds_one :shipping, RequiredAddress, prefix: "ship_"
+        end
+      end
+
+      header = "id,ship_street,ship_city\n"
+
+      assert {:ok, [%{id: 1, shipping: nil}]} =
+               Delimited.decode(OptionalShippingOrder, header <> "1,,\n")
+
+      assert {:error,
+              [%Error{reason: :required_field_missing, field: :street, column: 2, line: 2}]} =
+               Delimited.decode(OptionalShippingOrder, header <> "1,,Leeds\n")
+
+      written =
+        encode(OptionalShippingOrder, [struct!(OptionalShippingOrder, id: 1, shipping: nil)])
+
+      assert written == header <> "1,,\n"
+
+      assert Delimited.decode!(OptionalShippingOrder, written) == [
+               struct!(OptionalShippingOrder, id: 1, shipping: nil)
+             ]
+
+      error =
+        assert_raise Error, fn ->
+          encode(OptionalShippingOrder, [
+            struct!(OptionalShippingOrder,
+              id: 1,
+              shipping: struct!(RequiredAddress, street: nil, city: "Leeds")
+            )
+          ])
+        end
+
+      assert %Error{reason: :required_field_missing, field: :street, column: 2, line: 2} = error
+    end
+
+    test "suppresses nested required embed errors when the outer embed is absent" do
+      defmodule InnerReqAddress do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema do
+          field :street, :string, required: true
+        end
+      end
+
+      defmodule OuterContact do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema do
+          field :name, :string
+          embeds_one :address, InnerReqAddress, prefix: "addr_", required: true
+        end
+      end
+
+      defmodule OuterCompany do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema do
+          field :id, :integer
+          embeds_one :owner, OuterContact, prefix: "owner_"
+        end
+      end
+
+      header = "id,owner_name,owner_addr_street\n"
+
+      assert {:ok, [%{id: 1, owner: nil}]} =
+               Delimited.decode(OuterCompany, header <> "1,,\n")
+
+      assert {:error, [%Error{reason: :required_field_missing, field: :address, line: 2}]} =
+               Delimited.decode(OuterCompany, header <> "1,Ada,\n")
+    end
   end
 
   describe "declaration errors" do
@@ -313,6 +420,74 @@ defmodule Delimited.EmbedTest do
           delimited_schema do
             embeds_one :billing, Delimited.Test.Address, prefx: "billing_"
           end
+        end
+      end
+    end
+
+    test "refuses a non-boolean required option on an embed" do
+      assert_raise ArgumentError,
+                   ~r/the :required of embed :billing.*must be true or false/,
+                   fn ->
+                     defmodule NonBooleanRequired do
+                       use Delimited.Schema
+
+                       delimited_schema do
+                         embeds_one :billing, Delimited.Test.Address,
+                           prefix: "billing_",
+                           required: :yes
+                       end
+                     end
+                   end
+    end
+
+    test "refuses invalid :prefix and :at values on an embed" do
+      assert_raise ArgumentError, ~r/the :prefix of embed :billing.*must be a string/, fn ->
+        defmodule NonBinaryPrefix do
+          use Delimited.Schema
+
+          delimited_schema do
+            embeds_one :billing, Delimited.Test.Address, prefix: :billing_
+          end
+        end
+      end
+
+      for bad_at <- [0, -1, 2..10, nil, "2"] do
+        assert_raise ArgumentError, ~r/the :at of embed :payer.*positive starting byte/, fn ->
+          Delimited.Embed.expand!(
+            __MODULE__,
+            :one,
+            :payer,
+            Delimited.Test.Party,
+            [at: bad_at],
+            Delimited.Dialect.new!(:fixed)
+          )
+        end
+      end
+    end
+
+    test "refuses options inapplicable to the embed kind and layout" do
+      cases = [
+        {:one, :delimited, Delimited.Test.Address, [at: 2], :at},
+        {:one, :delimited, Delimited.Test.Address, [count: 2], :count},
+        {:one, :delimited, Delimited.Test.Address, [stride: 4], :stride},
+        {:many, :delimited, Delimited.Test.LineItem, [count: 2, prefix: "i_{n}_", at: 2], :at},
+        {:many, :delimited, Delimited.Test.LineItem, [count: 2, prefix: "i_{n}_", stride: 4],
+         :stride},
+        {:one, :fixed, Delimited.Test.Party, [prefix: "p_"], :prefix},
+        {:one, :fixed, Delimited.Test.Party, [count: 2], :count},
+        {:one, :fixed, Delimited.Test.Party, [stride: 14], :stride},
+        {:many, :fixed, Delimited.Test.Party, [count: 2, prefix: "p_{n}_"], :prefix}
+      ]
+
+      for {kind, layout, schema, opts, bad_opt} <- cases do
+        dialect =
+          case layout do
+            :delimited -> Delimited.Dialect.new!()
+            :fixed -> Delimited.Dialect.new!(:fixed)
+          end
+
+        assert_raise ArgumentError, ~r/option #{inspect(bad_opt)} cannot be used/, fn ->
+          Delimited.Embed.expand!(__MODULE__, kind, :child, schema, opts, dialect)
         end
       end
     end

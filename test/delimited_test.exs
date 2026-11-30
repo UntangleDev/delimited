@@ -231,6 +231,33 @@ defmodule DelimitedTest do
       assert {:ok, [%Employee{name: "A"}]} = Delimited.decode(Employee, csv, skip_rows: 1)
     end
 
+    test "reports a missing header row when input ends during skip_rows" do
+      assert {:error, [%Error{reason: :missing_header_row, schema: Employee}]} =
+               Delimited.decode(Employee, "", skip_rows: 1)
+
+      assert {:error, [%Error{reason: :missing_header_row, schema: Employee}]} =
+               Delimited.decode(Employee, "Quarterly report\n", skip_rows: 2)
+
+      assert {:error, [%Error{reason: :missing_header_row, schema: Employee}]} =
+               Delimited.decode(Employee, "Quarterly report\n", skip_rows: 1)
+
+      assert {:error, [%Error{reason: :missing_header_row, schema: Employee}]} =
+               Delimited.decode(Employee, "# note\n\nTitle\n", skip_rows: 2, comment: "#")
+    end
+
+    test "keeps line numbers accurate after skipped rows, comments, and blank lines" do
+      csv =
+        "# comment\n\nTitle\nEmployee ID,name,department,Hire Date,salary,active\nx,A,ENG,,,\n"
+
+      assert {:error, [%Error{reason: :cast_failed, line: 5, field: :id}]} =
+               Delimited.decode(Employee, csv, skip_rows: 1, comment: "#")
+    end
+
+    test "allows empty input after skip_rows when headers are disabled" do
+      assert {:ok, []} = Delimited.decode(Product, "", skip_rows: 1)
+      assert {:ok, []} = Delimited.decode(Product, "Title\n", skip_rows: 2)
+    end
+
     test "trims cells when told to" do
       csv = "Employee ID,name,department,Hire Date,salary,active\n  1  ,  A  ,ENG,,,\n"
 
@@ -245,7 +272,7 @@ defmodule DelimitedTest do
     end
 
     test "stops at a parse error but keeps the rows before it" do
-      assert {:error, [%Error{reason: :unescaped_quote, line: 4, column: 2}]} =
+      assert {:error, [%Error{reason: :unescaped_quote, schema: Employee, line: 4, column: 2}]} =
                Delimited.decode(Employee, @csv <> ~s(3,"C"x,ENG,,,\n))
     end
   end
@@ -291,7 +318,7 @@ defmodule DelimitedTest do
     end
 
     test "raises for a value that does not match its type" do
-      assert_raise Error, ~r/line 2, field :hired_on: cannot write "today"/, fn ->
+      assert_raise Error, ~r/line 2, column 4, field :hired_on: cannot write "today"/, fn ->
         encode(Employee, [%Employee{name: "A", hired_on: "today"}])
       end
     end
@@ -384,6 +411,21 @@ defmodule DelimitedTest do
 
       assert Delimited.decode!(Employee, encode(Employee, [row])) == [row]
     end
+
+    test "preserves values starting with the declared comment character" do
+      defmodule Commented do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema comment: "#", headers: false do
+          field :note, :string
+        end
+      end
+
+      written = encode(Commented, [%{note: "#urgent"}])
+      assert written == ~s("#urgent"\n)
+      assert Delimited.decode!(Commented, written) == [struct!(Commented, note: "#urgent")]
+    end
   end
 
   describe "read/3 and write/4" do
@@ -461,8 +503,11 @@ defmodule DelimitedTest do
       assert {:error,
               %Error{
                 reason: :unrepresentable_value,
+                schema: Employee,
                 field: :active,
+                column: 6,
                 line: 2,
+                path: ^path,
                 value: nil
               }} = Delimited.write(Employee, path, [%Employee{name: "A", active: nil}])
 

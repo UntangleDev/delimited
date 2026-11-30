@@ -35,6 +35,11 @@ defmodule Delimited.EncoderTest do
       assert encode(["a,b"], delimiter: "\t") == "a,b\n"
       assert encode(["a\tb"], delimiter: "\t") == ~s("a\tb"\n)
     end
+
+    test "quotes a first cell that starts with the declared comment byte" do
+      assert encode(["#urgent", "ok"], comment: "#") == ~s("#urgent",ok\n)
+      assert encode(["ok", "#not-first"], comment: "#") == "ok,#not-first\n"
+    end
   end
 
   describe "line breaks" do
@@ -53,7 +58,7 @@ defmodule Delimited.EncoderTest do
     end
 
     test "prefixes a cell a spreadsheet would evaluate" do
-      for text <- ["=1+1", "+SUM(A1)", "@SUM(A1)", "-cmd", "\tx"] do
+      for text <- ["=1+1", "+SUM(A1)", "@SUM(A1)", "-cmd", "\tx", "+1\n"] do
         assert encode([text], escape_formulas: true) == quoted("'" <> text)
       end
     end

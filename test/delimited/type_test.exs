@@ -103,6 +103,14 @@ defmodule Delimited.TypeTest do
       assert {:error, _expected} = Type.dump(:integer, "42", [])
       assert {:error, _expected} = Type.dump(:date, "2024-02-29", [])
       assert {:error, _expected} = Type.dump(:string, 42, [])
+      assert {:error, "a finite decimal number"} = Type.dump(:decimal, Decimal.new("NaN"), [])
+
+      assert {:error, "a finite decimal number"} =
+               Type.dump(:decimal, Decimal.new("Infinity"), [])
+    end
+
+    test "describes :utc_datetime as requiring an offset" do
+      assert Type.describe(:utc_datetime) == "a date and time in ISO 8601 form with an offset"
     end
 
     test "refuses a term the enumeration does not declare" do
@@ -131,6 +139,28 @@ defmodule Delimited.TypeTest do
     test "refuses an enumeration value that is neither an atom nor a mapping" do
       assert_raise ArgumentError, ~r/invalid enumeration value/, fn ->
         Type.validate!({:enum, ["draft"]})
+      end
+    end
+
+    test "refuses nil as an enumeration term" do
+      assert_raise ArgumentError, ~r/cannot map nil/, fn ->
+        Type.validate!({:enum, [nil]})
+      end
+
+      assert_raise ArgumentError, ~r/cannot map nil/, fn ->
+        Type.validate!({:enum, [nil: "N", active: "A"]})
+      end
+    end
+
+    test "refuses duplicate terms in an enumeration" do
+      assert_raise ArgumentError, ~r/declares the term :draft more than once/, fn ->
+        Type.validate!({:enum, [draft: "D", draft: "X"]})
+      end
+    end
+
+    test "refuses duplicate file spellings in an enumeration" do
+      assert_raise ArgumentError, ~r/maps "X" to more than one term \(:draft, :published\)/, fn ->
+        Type.validate!({:enum, [draft: "X", published: "X"]})
       end
     end
 

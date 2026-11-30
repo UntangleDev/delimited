@@ -64,19 +64,22 @@ defmodule Delimited.Type do
 
   | Directive | Reads |
   |---|---|
-  | `%Y` | a year of up to four digits |
+  | `%Y` | a four-digit year |
   | `%y` | a two-digit year. See the century note below |
-  | `%m` | a month number |
-  | `%d` | a day |
-  | `%H`, `%M`, `%S` | hour, minute, second |
+  | `%m` | a month number (one or two digits when separated; two digits when adjacent to another number) |
+  | `%d` | a day (one or two digits when separated; two digits when adjacent to another number) |
+  | `%H` | an hour (one or two digits when separated; two digits when adjacent to another number) |
+  | `%M`, `%S` | a two-digit minute or second |
   | `%B` | a month's full English name, in any case |
   | `%b` | a month's abbreviated English name, in any case |
   | `%%` | a literal `%` |
 
   Any other character in the format matches itself, so `%d-%b-%Y` reads
-  `01-Mar-2024`. A number is read greedily up to its width, which means a format
-  writing `01` still reads `1` where a separator follows it, and that a format
-  with no separators at all, such as `%Y%m%d`, still divides correctly.
+  `01-Mar-2024`. Separated `%m`, `%d`, and `%H` directives accept one or two
+  digits, so `%d/%m/%Y` reads both `01/03/2024` and `1/3/2024`. Fixed-width
+  components (`%Y`, `%y`, `%M`, `%S`) and numeric directives with no separator
+  between them (such as `%Y%m%d`) require their exact digit count, so a
+  truncated date fails rather than silently reading a wrong date.
 
   Declaring several formats reads a supplier who cannot keep to one:
 
@@ -219,7 +222,9 @@ defmodule Delimited.Type do
   def validate!(type) when type in @builtins, do: type
 
   def validate!({:enum, values}) when is_list(values) and values != [] do
-    {:enum, Enum.map(values, &validate_enum_value!(&1, values))}
+    normalized = Enum.map(values, &validate_enum_value!(&1, values))
+    check_unique_enum!(normalized, values)
+    {:enum, normalized}
   end
 
   def validate!(module) when is_atom(module) do
@@ -249,7 +254,7 @@ defmodule Delimited.Type do
   def describe(:date), do: "a date in ISO 8601 form (YYYY-MM-DD)"
   def describe(:time), do: "a time in ISO 8601 form (hh:mm:ss)"
   def describe(:naive_datetime), do: "a date and time in ISO 8601 form"
-  def describe(:utc_datetime), do: "a date and time in ISO 8601 form, with or without an offset"
+  def describe(:utc_datetime), do: "a date and time in ISO 8601 form with an offset"
   def describe(:decimal), do: "a finite decimal number"
   def describe({:enum, values}), do: "one of #{words(Enum.map(values, &elem(&1, 1)))}"
   def describe(module) when is_atom(module), do: "a value #{inspect(module)} accepts"
@@ -353,7 +358,9 @@ defmodule Delimited.Type do
       end
     end
 
-    defp dump_decimal(%Decimal{} = value), do: {:ok, Decimal.to_string(value, :normal)}
+    defp dump_decimal(%Decimal{coef: coefficient} = value) when is_integer(coefficient),
+      do: {:ok, Decimal.to_string(value, :normal)}
+
     defp dump_decimal(_other), do: {:error, describe(:decimal)}
   else
     defp cast_decimal(_text), do: raise(ArgumentError, @decimal_missing)
@@ -395,7 +402,10 @@ defmodule Delimited.Type do
 
   defp words(list), do: Enum.map_join(list, ", ", &inspect/1)
 
-  defp validate_enum_value!(term, _values) when is_atom(term) and not is_nil(term),
+  defp validate_enum_value!(nil, values), do: raise_nil_enum!(values)
+  defp validate_enum_value!({nil, _text}, values), do: raise_nil_enum!(values)
+
+  defp validate_enum_value!(term, _values) when is_atom(term),
     do: {term, Atom.to_string(term)}
 
   defp validate_enum_value!({term, text}, _values) when is_atom(term) and is_binary(text),
@@ -405,6 +415,43 @@ defmodule Delimited.Type do
     raise ArgumentError,
           "invalid enumeration value #{inspect(other)} in #{inspect({:enum, values})}. " <>
             "Give a list of atoms, or a keyword list mapping each atom to its text."
+  end
+
+  defp raise_nil_enum!(values) do
+    raise ArgumentError,
+          "enumeration #{inspect({:enum, values})} cannot map nil because nil is owned by " <>
+            "null handling. Use a non-nil atom, or declare the text in :null."
+  end
+
+  defp check_unique_enum!(normalized, values) do
+    case duplicate_by(normalized, &elem(&1, 0)) do
+      nil ->
+        :ok
+
+      {term, _entries} ->
+        raise ArgumentError,
+              "enumeration #{inspect({:enum, values})} declares the term #{inspect(term)} " <>
+                "more than once. Give each term one spelling so reading and writing agree."
+    end
+
+    case duplicate_by(normalized, &elem(&1, 1)) do
+      nil ->
+        :ok
+
+      {text, entries} ->
+        terms = Enum.map_join(entries, ", ", fn {term, _text} -> inspect(term) end)
+
+        raise ArgumentError,
+              "enumeration #{inspect({:enum, values})} maps #{inspect(text)} to more than " <>
+                "one term (#{terms}). Give each term a distinct spelling so reading and " <>
+                "writing agree."
+    end
+  end
+
+  defp duplicate_by(entries, key_fun) do
+    entries
+    |> Enum.group_by(key_fun)
+    |> Enum.find(fn {_key, group} -> length(group) > 1 end)
   end
 
   defp module_name?(module) do

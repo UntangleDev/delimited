@@ -16,8 +16,10 @@ defmodule Delimited.Strftime do
   # A format is compiled with the schema. Reading each row then walks the
   # compiled directives rather than the format string.
 
+  @type part :: :year | :short_year | :month | :day | :hour | :minute | :second
+
   @type directive ::
-          {:number, :year | :month | :day | :hour | :minute | :second, pos_integer()}
+          {:number, part(), pos_integer(), pos_integer()}
           | {:month_name, [{String.t(), pos_integer(), pos_integer()}]}
           | {:literal, binary()}
 
@@ -42,10 +44,15 @@ defmodule Delimited.Strftime do
   Raises `ArgumentError`, since a format is written by a programmer and a
   mistake in one should fail the build.
   """
-  @spec compile!(String.t(), atom(), atom()) :: compiled()
+  @spec compile!(term(), atom(), atom()) :: compiled()
   def compile!(format, type, field) when is_binary(format) do
-    directives = directives!(format, format, field, [])
+    directives =
+      format
+      |> directives!(format, field, [])
+      |> tighten_adjacent()
+
     supplied = Enum.flat_map(directives, &supplies/1)
+    check_duplicates!(supplied, format, field)
     missing = Enum.reject(Map.fetch!(@required, type), &(&1 in supplied))
 
     if missing == [] do
@@ -58,33 +65,81 @@ defmodule Delimited.Strftime do
     end
   end
 
+  def compile!(other, _type, field) do
+    raise ArgumentError,
+          "the :format of field #{inspect(field)} must be a format string or a non-empty " <>
+            "list of format strings, got: #{inspect(other)}."
+  end
+
+  defp check_duplicates!(supplied, format, field) do
+    case supplied |> Enum.frequencies() |> Enum.find(fn {_part, count} -> count > 1 end) do
+      nil ->
+        :ok
+
+      {part, _count} ->
+        raise ArgumentError,
+              "the :format #{inspect(format)} of field #{inspect(field)} states the #{part} " <>
+                "more than once. State each component once so reading is unambiguous."
+    end
+  end
+
   defp directives!("", _format, _field, acc), do: acc |> Enum.reverse() |> merge_literals()
 
   defp directives!("%%" <> rest, format, field, acc),
     do: directives!(rest, format, field, [{:literal, "%"} | acc])
 
-  defp directives!("%" <> <<letter, rest::binary>>, format, field, acc) do
-    directives!(rest, format, field, [directive!(letter, format, field) | acc])
+  defp directives!("%", format, field, _acc) do
+    raise ArgumentError,
+          "the :format #{inspect(format)} of field #{inspect(field)} ends with an incomplete %. " <>
+            "Use %% for a literal percent sign."
+  end
+
+  defp directives!(<<"%", char::utf8, rest::binary>>, format, field, acc) do
+    directives!(rest, format, field, [directive!(char, format, field) | acc])
+  end
+
+  defp directives!(<<"%", byte, _rest::binary>>, format, field, _acc) do
+    raise ArgumentError,
+          "the :format #{inspect(format)} of field #{inspect(field)} has an invalid directive " <>
+            "after % (byte #{byte}). The directives that can be read back are " <>
+            "%Y %y %m %d %H %M %S %B %b and %%."
   end
 
   defp directives!(<<byte, rest::binary>>, format, field, acc),
     do: directives!(rest, format, field, [{:literal, <<byte>>} | acc])
 
-  defp directive!(?Y, _format, _field), do: {:number, :year, 4}
-  defp directive!(?y, _format, _field), do: {:number, :short_year, 2}
-  defp directive!(?m, _format, _field), do: {:number, :month, 2}
-  defp directive!(?d, _format, _field), do: {:number, :day, 2}
-  defp directive!(?H, _format, _field), do: {:number, :hour, 2}
-  defp directive!(?M, _format, _field), do: {:number, :minute, 2}
-  defp directive!(?S, _format, _field), do: {:number, :second, 2}
+  defp directive!(?Y, _format, _field), do: {:number, :year, 4, 4}
+  defp directive!(?y, _format, _field), do: {:number, :short_year, 2, 2}
+  defp directive!(?m, _format, _field), do: {:number, :month, 1, 2}
+  defp directive!(?d, _format, _field), do: {:number, :day, 1, 2}
+  defp directive!(?H, _format, _field), do: {:number, :hour, 1, 2}
+  defp directive!(?M, _format, _field), do: {:number, :minute, 2, 2}
+  defp directive!(?S, _format, _field), do: {:number, :second, 2, 2}
   defp directive!(?B, _format, _field), do: {:month_name, comparable(@months)}
   defp directive!(?b, _format, _field), do: {:month_name, comparable(@abbreviated)}
 
-  defp directive!(letter, format, field) do
+  defp directive!(char, format, field) do
     raise ArgumentError,
-          "the :format #{inspect(format)} of field #{inspect(field)} uses %#{<<letter>>}, " <>
+          "the :format #{inspect(format)} of field #{inspect(field)} uses %#{<<char::utf8>>}, " <>
             "which cannot be read back. The directives that can are " <>
             "%Y %y %m %d %H %M %S %B %b and %%, and any other character matches itself."
+  end
+
+  # When two numeric directives touch without a separator (such as %Y%m%d),
+  # every touching directive must consume its exact width. Otherwise a missing
+  # digit silently shifts values into a wrong date.
+  defp tighten_adjacent(directives), do: tighten_adjacent(directives, false, [])
+
+  defp tighten_adjacent([], _prev_number?, acc), do: Enum.reverse(acc)
+
+  defp tighten_adjacent([{:number, part, min, max} | rest], prev_number?, acc) do
+    next_number? = match?([{:number, _, _, _} | _], rest)
+    min_width = if prev_number? or next_number?, do: max, else: min
+    tighten_adjacent(rest, true, [{:number, part, min_width, max} | acc])
+  end
+
+  defp tighten_adjacent([other | rest], _prev_number?, acc) do
+    tighten_adjacent(rest, false, [other | acc])
   end
 
   # Month names are folded and measured once, when the schema compiles, rather
@@ -103,8 +158,8 @@ defmodule Delimited.Strftime do
   defp merge_literals([directive | rest]), do: [directive | merge_literals(rest)]
   defp merge_literals([]), do: []
 
-  defp supplies({:number, :short_year, _width}), do: [:year]
-  defp supplies({:number, part, _width}), do: [part]
+  defp supplies({:number, :short_year, _min, _max}), do: [:year]
+  defp supplies({:number, part, _min, _max}), do: [part]
   defp supplies({:month_name, _names}), do: [:month]
   defp supplies({:literal, _text}), do: []
 
@@ -140,8 +195,8 @@ defmodule Delimited.Strftime do
     end
   end
 
-  defp read([{:number, part, width} | directives], input, parts) do
-    case take_digits(input, width, 0, 0) do
+  defp read([{:number, part, min_width, max_width} | directives], input, parts) do
+    case take_digits(input, max_width, min_width, 0, 0) do
       {:ok, value, rest} -> read(directives, rest, Map.put(parts, part, value))
       :error -> :error
     end
@@ -168,17 +223,21 @@ defmodule Delimited.Strftime do
     end
   end
 
-  # Digits are taken greedily up to the directive's width, so that a format
-  # writing "01" also reads "1" where a separator follows, while a format with
-  # no separators still divides its fields correctly.
-  defp take_digits(input, 0, value, _taken), do: {:ok, value, input}
+  # Digits are taken greedily up to `max_width`, requiring at least `min_width`
+  # digits so truncated years or compact dates fail rather than reading wrong
+  # dates.
+  defp take_digits(input, 0, min_width, value, taken) when taken >= min_width,
+    do: {:ok, value, input}
 
-  defp take_digits(<<digit, rest::binary>>, width, value, taken) when digit in ?0..?9 do
-    take_digits(rest, width - 1, value * 10 + (digit - ?0), taken + 1)
+  defp take_digits(<<digit, rest::binary>>, remaining, min_width, value, taken)
+       when digit in ?0..?9 do
+    take_digits(rest, remaining - 1, min_width, value * 10 + (digit - ?0), taken + 1)
   end
 
-  defp take_digits(_input, _width, _value, 0), do: :error
-  defp take_digits(input, _width, value, _taken), do: {:ok, value, input}
+  defp take_digits(input, _remaining, min_width, value, taken) when taken >= min_width,
+    do: {:ok, value, input}
+
+  defp take_digits(_input, _remaining, _min_width, _value, _taken), do: :error
 
   defp build(:date, parts), do: wrap(Date.new(year(parts), parts.month, parts.day))
 

@@ -296,6 +296,11 @@ defmodule Delimited.Field do
                 "can use. A type of its own is the place to read anything else that the " <>
                 "file writes in a shape of its own."
 
+      [] ->
+        raise ArgumentError,
+              "the :format of field #{inspect(name)} cannot be an empty list. " <>
+                "Give a format string or a non-empty list of format strings."
+
       formats ->
         [format: formats |> List.wrap() |> Enum.map(&Strftime.compile!(&1, type, name))]
     end

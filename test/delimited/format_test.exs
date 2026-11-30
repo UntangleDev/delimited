@@ -80,6 +80,13 @@ defmodule Delimited.FormatTest do
     test "a declared format replaces ISO 8601 rather than adding to it" do
       assert {:error, [%Error{field: :uk}]} = decode("2024-03-01,,,,,,,,")
     end
+
+    test "refuses under-length years, minutes, and adjacent compact digits" do
+      assert {:error, [%Error{reason: :cast_failed, field: :uk}]} = decode("01/03/24,,,,,,,,")
+      assert {:error, [%Error{reason: :cast_failed, field: :compact}]} = decode(",,2024112,,,,,,")
+      assert {:error, [%Error{reason: :cast_failed, field: :short}]} = decode(",,,,01-Mar-2,,,,")
+      assert {:error, [%Error{reason: :cast_failed, field: :at}]} = decode(",,,,,,09:5,,")
+    end
   end
 
   describe "the two-digit year window" do
@@ -163,6 +170,40 @@ defmodule Delimited.FormatTest do
             field :n, :integer, format: "%Y"
           end
         end
+      end
+    end
+
+    test "refuses an empty format list or non-binary format" do
+      assert_raise ArgumentError, ~r/cannot be an empty list/, fn ->
+        Delimited.Field.new!(:d, :date, format: [])
+      end
+
+      assert_raise ArgumentError, ~r/must be a format string/, fn ->
+        Delimited.Field.new!(:d, :date, format: 123)
+      end
+
+      assert_raise ArgumentError, ~r/must be a format string/, fn ->
+        Delimited.Field.new!(:d, :date, format: ["%Y-%m-%d", :iso])
+      end
+    end
+
+    test "refuses a trailing % or non-ASCII directive" do
+      assert_raise ArgumentError, ~r/ends with an incomplete %/, fn ->
+        Delimited.Field.new!(:d, :date, format: "%Y-%m-%d%")
+      end
+
+      assert_raise ArgumentError, ~r/uses %é, which cannot be read back/, fn ->
+        Delimited.Field.new!(:d, :date, format: "%Y-%m-%d%é")
+      end
+    end
+
+    test "refuses a format that states the same component more than once" do
+      assert_raise ArgumentError, ~r/states the year more than once/, fn ->
+        Delimited.Field.new!(:d, :date, format: "%Y-%y-%m-%d")
+      end
+
+      assert_raise ArgumentError, ~r/states the month more than once/, fn ->
+        Delimited.Field.new!(:d, :date, format: "%m/%B/%d/%Y")
       end
     end
   end

@@ -93,6 +93,17 @@ defmodule Delimited.FixedLayoutTest do
                Delimited.decode(Payment, "a header line\n" <> @ada <> "\n", headers: true)
     end
 
+    test "reports a missing header row under fixed layout when headers are enabled" do
+      assert {:error, [%Error{reason: :missing_header_row, schema: Payment}]} =
+               Delimited.decode(Payment, "", headers: true)
+
+      assert {:error, [%Error{reason: :missing_header_row, schema: Payment}]} =
+               Delimited.decode(Payment, "Title\n", headers: true, skip_rows: 1)
+
+      assert {:ok, []} =
+               Delimited.decode(Payment, "Title\nHeader\n", headers: true, skip_rows: 1)
+    end
+
     test "skips rows before the records" do
       input = "Payment report\n\n" <> @ada <> "\n"
 
@@ -149,6 +160,71 @@ defmodule Delimited.FixedLayoutTest do
       written = encode(Payment, [%Payment{record_type: "6", amount: nil}])
 
       assert binary_part(written, 11, 8) == "        "
+    end
+
+    test "refuses line-framed values containing a line feed, trailing carriage return, or leading comment" do
+      defmodule LineText do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema :fixed, comment: "#" do
+          field :value, :string, at: 1..4
+        end
+      end
+
+      for value <- ["a\nb", "abc\r", "#abc"] do
+        error =
+          assert_raise Error, fn ->
+            encode(LineText, [%{value: value}])
+          end
+
+        assert %Error{reason: :unrepresentable_value, schema: LineText, field: :value, column: 1} =
+                 error
+      end
+    end
+
+    @tag :tmp_dir
+    test "populates schema, line, and path on a fixed header that is too wide", %{
+      tmp_dir: tmp_dir
+    } do
+      defmodule NarrowHeader do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema :fixed, headers: true do
+          field :very_long_header, :string, at: 1..4
+        end
+      end
+
+      error = assert_raise Error, fn -> encode(NarrowHeader, []) end
+      assert %Error{reason: :value_too_wide, schema: NarrowHeader, line: 1, column: 1} = error
+
+      path = Path.join(tmp_dir, "narrow.txt")
+
+      assert {:error,
+              %Error{
+                reason: :value_too_wide,
+                schema: NarrowHeader,
+                line: 1,
+                column: 1,
+                path: ^path
+              }} = Delimited.write(NarrowHeader, path, [])
+    end
+
+    test "does not pin the input chunk in retained fixed-width strings" do
+      defmodule WideFixed do
+        @moduledoc false
+        use Delimited.Schema
+
+        delimited_schema :fixed do
+          field :name, :string, at: 1..100
+        end
+      end
+
+      chunk = String.duplicate("a", 100) <> String.duplicate("x", 60_000) <> "\n"
+      {:ok, [row]} = Delimited.decode(WideFixed, chunk)
+
+      assert :binary.referenced_byte_size(row.name) == byte_size(row.name)
     end
   end
 

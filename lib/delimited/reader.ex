@@ -70,9 +70,14 @@ defmodule Delimited.Reader do
 
   defp step(_element, :halted, _schema, _fields, _dialect), do: {:halt, :halted}
 
-  defp step({:error, error}, _state, _schema, _fields, _dialect), do: {[{:error, error}], :halted}
+  defp step({:error, error}, _state, schema, _fields, _dialect),
+    do: {[{:error, %{error | schema: schema}}], :halted}
 
   defp step(:end_of_input, :header, schema, _fields, _dialect) do
+    {[{:error, Error.new(:missing_header_row, schema: schema)}], :halted}
+  end
+
+  defp step(:end_of_input, {:skip, _remaining}, schema, _fields, %{headers: true}) do
     {[{:error, Error.new(:missing_header_row, schema: schema)}], :halted}
   end
 
@@ -190,64 +195,92 @@ defmodule Delimited.Reader do
     end
   end
 
-  # The values come out in the order the fields were declared, which is the
+  # The outcomes come out in the order the fields were declared, which is the
   # order a schema's shape flattens in, so the two are walked together to
-  # rebuild whatever nesting the schema declared.
+  # rebuild whatever nesting the schema declared. Keeping absent-cell outcomes
+  # distinct lets an optional embed drop child required errors when the entire
+  # group is blank.
   defp cast_cells(schema, mapping, line, cells, dialect) do
-    {values, errors} =
-      Enum.reduce(mapping, {[], []}, fn {field, index}, {values, errors} ->
-        case cast_cell(field, index, cells, dialect) do
-          {:ok, value} ->
-            {[value | values], errors}
-
-          {:error, error} ->
-            {values, [locate(error, schema, field, line, index) | errors]}
+    outcomes =
+      Enum.map(mapping, fn {field, index} ->
+        case cast_cell_outcome(field, index, cells, dialect) do
+          {:ok, value} -> {:ok, value}
+          :absent -> absent_outcome(schema, field, line, index)
+          {:error, error} -> {:error, locate(error, schema, field, line, index)}
         end
       end)
 
-    case errors do
-      [] -> build(schema, Enum.reverse(values), line)
-      errors -> {:error, Enum.reverse(errors)}
+    Embed.build(schema.__delimited__(:shape), outcomes, schema, line)
+  end
+
+  defp absent_outcome(schema, %Field{required: true} = field, line, index) do
+    {:absent, field.default,
+     locate(Error.new(:required_field_missing), schema, field, line, index)}
+  end
+
+  defp absent_outcome(_schema, %Field{default: default}, _line, _index) do
+    {:absent, default, nil}
+  end
+
+  defp cast_cell_outcome(%Field{}, nil, _row, _dialect), do: :absent
+
+  defp cast_cell_outcome(%Field{} = field, {offset, length}, record, dialect) do
+    case read_field_outcome(field, binary_part(record, offset, length), dialect) do
+      {:ok, value} -> {:ok, detach_binary(value)}
+      :absent -> :absent
+      {:error, %Error{value: value} = error} -> {:error, %{error | value: detach_binary(value)}}
     end
   end
 
-  defp build(schema, values, line) do
-    case Embed.build(schema.__delimited__(:shape), values, schema, line) do
-      {:ok, struct} -> {:ok, struct}
-      {:error, errors} -> {:error, Enum.map(errors, &%{&1 | schema: schema})}
+  defp cast_cell_outcome(%Field{} = field, index, cells, dialect) do
+    read_field_outcome(field, elem(cells, index), dialect)
+  end
+
+  # Fixed-width fields are sliced directly from the read chunk. Copying a
+  # retained sub-binary prevents one string field from pinning an entire 64 KiB
+  # input chunk in memory.
+  defp detach_binary(value) when is_binary(value) do
+    if byte_size(value) < :binary.referenced_byte_size(value) do
+      :binary.copy(value)
+    else
+      value
     end
   end
 
-  defp cast_cell(%Field{} = field, nil, _row, _dialect), do: absent(field)
-
-  defp cast_cell(%Field{} = field, {offset, length}, record, dialect) do
-    read_field(field, binary_part(record, offset, length), dialect)
-  end
-
-  defp cast_cell(%Field{} = field, index, cells, dialect) do
-    read_field(field, elem(cells, index), dialect)
-  end
+  defp detach_binary(value), do: value
 
   @doc false
   @spec read_field(Field.t(), binary(), Dialect.t()) :: {:ok, term()} | {:error, Error.t()}
-  def read_field(%Field{} = field, text, %Dialect{layout: :fixed} = dialect) do
+  def read_field(%Field{} = field, text, %Dialect{} = dialect) do
+    case read_field_outcome(field, text, dialect) do
+      {:ok, value} -> {:ok, value}
+      :absent -> absent(field)
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  @doc false
+  @spec read_field_outcome(Field.t(), binary(), Dialect.t()) ::
+          {:ok, term()} | :absent | {:error, Error.t()}
+  def read_field_outcome(%Field{} = field, text, %Dialect{layout: :fixed} = dialect) do
     # Slicing by byte can cut a multi-byte character in half. This usually means
     # that the positions count characters instead of bytes. Refusing the field
     # prevents the fragments from reaching a type as plausible text.
     if String.valid?(text) do
-      text |> unpad(field) |> read(field, dialect)
+      text |> unpad(field) |> read_outcome(field, dialect)
     else
       {:error, Error.new(:invalid_encoding, value: text)}
     end
   end
 
-  def read_field(%Field{} = field, text, %Dialect{} = dialect), do: read(text, field, dialect)
+  def read_field_outcome(%Field{} = field, text, %Dialect{} = dialect),
+    do: read_outcome(text, field, dialect)
 
-  defp read(text, %Field{} = field, dialect) do
+  defp read_outcome(text, %Field{} = field, dialect) do
     text = trim(text, trim?(field, dialect))
 
     if text in nulls(field, dialect) do
-      absent(field)
+      :absent
     else
       case Type.cast(field.type, text, field.opts) do
         {:ok, value} -> {:ok, value}

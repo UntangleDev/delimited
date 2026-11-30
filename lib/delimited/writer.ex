@@ -48,9 +48,13 @@ defmodule Delimited.Writer do
     # A header is text, so it is placed like text however its field pads its
     # own values: a zero-padded amount column would otherwise be headed
     # "000AMOUNT".
-    fields
-    |> Enum.map(&{&1, &1.header, :left, @filler})
-    |> record(dialect)
+    with {:ok, record} <-
+           fields
+           |> Enum.map(&{&1, &1.header, :left, @filler})
+           |> record(dialect),
+         :ok <- check_fixed_line_framing(record, fields, dialect) do
+      {:ok, record}
+    end
   end
 
   defp header_row(fields, dialect) do
@@ -64,7 +68,8 @@ defmodule Delimited.Writer do
           {:ok, iodata()} | {:error, Error.t()}
   def row(schema, shape, row, line, %Dialect{layout: :fixed} = dialect) when is_map(row) do
     with {:ok, values} <- Embed.values(shape, row),
-         {:ok, cells} <- placements(values, dialect),
+         record_end = fixed_record_end(values),
+         {:ok, cells} <- placements(values, dialect, record_end),
          {:ok, record} <- record(cells, dialect) do
       {:ok, record}
     else
@@ -93,22 +98,30 @@ defmodule Delimited.Writer do
     {:error, error}
   end
 
-  defp cells(values, dialect) do
-    reduce_cells(values, dialect, fn _field, _value, cell -> cell end)
+  defp fixed_record_end(values) do
+    values |> Enum.map(fn {field, _value, _absent?} -> Field.ends_at(field) end) |> Enum.max()
   end
 
-  defp placements(values, dialect) do
-    reduce_cells(values, dialect, fn field, value, cell ->
+  defp cells(values, dialect) do
+    reduce_cells(values, dialect, nil, fn _field, _value, cell -> cell end)
+  end
+
+  defp placements(values, dialect, record_end) do
+    reduce_cells(values, dialect, record_end, fn field, value, cell ->
       placement(field, IO.iodata_to_binary(cell), value)
     end)
   end
 
-  defp reduce_cells(values, dialect, wrap) do
+  defp reduce_cells(values, dialect, record_end, wrap) do
     values
-    |> Enum.reduce_while([], fn {field, value}, cells ->
-      case dump(field, value, dialect) do
-        {:ok, cell} -> {:cont, [wrap.(field, value, cell) | cells]}
-        {:error, error} -> {:halt, %{error | field: field.name}}
+    |> Enum.with_index(1)
+    |> Enum.reduce_while([], fn {{field, value, absent_embed?}, index}, cells ->
+      case dump(field, value, absent_embed?, dialect, record_end) do
+        {:ok, cell} ->
+          {:cont, [wrap.(field, value, cell) | cells]}
+
+        {:error, error} ->
+          {:halt, %{error | field: field.name, column: write_column(field, index, dialect)}}
       end
     end)
     |> case do
@@ -116,6 +129,9 @@ defmodule Delimited.Writer do
       cells -> {:ok, Enum.reverse(cells)}
     end
   end
+
+  defp write_column(%Field{at: {offset, _length}}, _index, %{layout: :fixed}), do: offset + 1
+  defp write_column(_field, index, _dialect), do: index
 
   # A field with no value is left blank rather than filled with its pad byte.
   # Padding is for values; filling an empty numeric field with zeros would state
@@ -182,36 +198,127 @@ defmodule Delimited.Writer do
   defp terminator(%{record_length: :line, newline: newline}), do: newline
   defp terminator(_dialect), do: []
 
-  defp dump(%Field{required: true}, nil, _dialect) do
+  defp dump(%Field{} = field, nil, true, dialect, record_end) do
+    cell = null(field, dialect)
+    preserve(field, nil, true, cell, dialect, record_end)
+  end
+
+  defp dump(%Field{required: true}, nil, false, _dialect, _record_end) do
     {:error, Error.new(:required_field_missing)}
   end
 
-  defp dump(%Field{} = field, nil, dialect) do
+  defp dump(%Field{} = field, nil, false, dialect, record_end) do
     cell = null(field, dialect)
-    preserve(field, nil, cell, dialect)
+    preserve(field, nil, false, cell, dialect, record_end)
   end
 
-  defp dump(%Field{} = field, value, dialect) do
+  defp dump(%Field{} = field, value, false, dialect, record_end) do
     case Type.dump(field.type, value, field.opts) do
-      {:ok, cell} -> preserve(field, value, IO.iodata_to_binary(cell), dialect)
-      {:error, expected} -> {:error, Error.new(:dump_failed, value: value, detail: expected)}
+      {:ok, cell} ->
+        preserve(field, value, false, IO.iodata_to_binary(cell), dialect, record_end)
+
+      {:error, expected} ->
+        {:error, Error.new(:dump_failed, value: value, detail: expected)}
     end
   end
 
   # A successful dump is not enough. Trimming, null handling, fixed-width
-  # padding, a temporal format, or the type's own cast can still change the
-  # value. Apply the same read path before emitting the cell, so the writer
-  # refuses data that the declared reader cannot recover.
-  defp preserve(field, value, cell, dialect) do
+  # padding, line framing, a temporal format, or the type's own cast can still
+  # change the value. Apply the same read path before emitting the cell, so the
+  # writer refuses data that the declared reader cannot recover.
+  defp preserve(field, value, absent_embed?, cell, dialect, record_end) do
     case rendered_field(field, value, cell, dialect) do
       :too_wide ->
         # `placement/3` owns this error because it can report both byte counts.
         {:ok, cell}
 
       rendered ->
-        preserve_read(field, value, cell, rendered, dialect)
+        with :ok <- check_fixed_field_framing(field, value, rendered, dialect, record_end) do
+          preserve_read(field, value, absent_embed?, cell, rendered, dialect)
+        end
     end
   end
+
+  defp check_fixed_field_framing(
+         field,
+         value,
+         rendered,
+         %{layout: :fixed, record_length: :line} = dialect,
+         record_end
+       ) do
+    cond do
+      String.contains?(rendered, "\n") ->
+        unrepresentable(value, "a line-framed fixed-width record cannot contain a line feed")
+
+      is_integer(dialect.comment) and elem(field.at, 0) == 0 and
+          starts_with_byte?(rendered, dialect.comment) ->
+        unrepresentable(
+          value,
+          "a line-framed record starting with #{inspect(<<dialect.comment>>)} would be discarded as a comment"
+        )
+
+      Field.ends_at(field) == record_end and String.ends_with?(rendered, "\r") ->
+        unrepresentable(
+          value,
+          "a trailing carriage return at the end of a line-framed record would be stripped"
+        )
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_fixed_field_framing(_field, _value, _rendered, _dialect, _record_end), do: :ok
+
+  defp check_fixed_line_framing(record, fields, %{layout: :fixed, record_length: :line} = dialect) do
+    line_bytes =
+      record
+      |> IO.iodata_to_binary()
+      |> String.trim_trailing(dialect.newline)
+
+    first_field = Enum.min_by(fields, & &1.at)
+
+    cond do
+      String.contains?(line_bytes, "\n") ->
+        {:error,
+         Error.new(:unrepresentable_value,
+           field: first_field.name,
+           column: elem(first_field.at, 0) + 1,
+           value: line_bytes,
+           detail: "a line-framed fixed-width header cannot contain a line feed"
+         )}
+
+      is_integer(dialect.comment) and starts_with_byte?(line_bytes, dialect.comment) ->
+        {:error,
+         Error.new(:unrepresentable_value,
+           field: first_field.name,
+           column: 1,
+           value: first_field.header,
+           detail:
+             "a line-framed header starting with #{inspect(<<dialect.comment>>)} would be discarded as a comment"
+         )}
+
+      String.ends_with?(line_bytes, "\r") ->
+        last_field = Enum.max_by(fields, &Field.ends_at/1)
+
+        {:error,
+         Error.new(:unrepresentable_value,
+           field: last_field.name,
+           column: elem(last_field.at, 0) + 1,
+           value: last_field.header,
+           detail:
+             "a trailing carriage return at the end of a line-framed header would be stripped"
+         )}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_fixed_line_framing(_record, _fields, _dialect), do: :ok
+
+  defp starts_with_byte?(<<byte, _rest::binary>>, byte), do: true
+  defp starts_with_byte?(_binary, _byte), do: false
 
   defp rendered_field(field, value, cell, %{layout: :fixed}) do
     {_offset, width} = field.at
@@ -225,7 +332,23 @@ defmodule Delimited.Writer do
 
   defp rendered_field(_field, _value, cell, _dialect), do: cell
 
-  defp preserve_read(field, value, cell, rendered, dialect) do
+  defp preserve_read(field, nil, true, cell, rendered, dialect) do
+    case Reader.read_field_outcome(field, rendered, dialect) do
+      :absent when is_nil(field.default) ->
+        {:ok, cell}
+
+      :absent ->
+        unrepresentable(nil, "it would read back as #{inspect(field.default)}")
+
+      {:ok, read_value} ->
+        unrepresentable(nil, "it would read back as #{inspect(read_value)}")
+
+      {:error, %Error{reason: reason}} ->
+        unrepresentable(nil, "the written cell would be refused with #{inspect(reason)}")
+    end
+  end
+
+  defp preserve_read(field, value, false, cell, rendered, dialect) do
     case Reader.read_field(field, rendered, dialect) do
       {:ok, ^value} ->
         {:ok, cell}

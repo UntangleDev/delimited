@@ -68,9 +68,10 @@ defmodule Delimited.ErrorTest do
       assert message =~ ":eacces"
     end
 
-    test "distinguishes open, write, and close failures" do
+    test "distinguishes open, read, write, and close failures" do
       for {operation, text} <- [
             open: "cannot open",
+            read: "cannot read",
             write: "cannot write",
             close: "cannot finish"
           ] do

@@ -121,7 +121,7 @@ defmodule Delimited.Schema do
 
       try do
         import Delimited.Schema,
-          only: [field: 2, field: 3, embeds_one: 2, embeds_one: 3, embeds_many: 3]
+          only: [field: 1, field: 2, field: 3, embeds_one: 2, embeds_one: 3, embeds_many: 3]
 
         unquote(block)
       after
@@ -236,8 +236,17 @@ defmodule Delimited.Schema do
 
   @doc false
   @spec __embed__(module(), :one | :many, atom(), module(), keyword()) :: :ok
-  def __embed__(module, kind, name, schema, opts) when is_atom(name) and is_list(opts) do
+  def __embed__(module, kind, name, schema, opts)
+      when is_atom(name) and not is_nil(name) and is_list(opts) do
     Module.put_attribute(module, :delimited_declarations, {:embed, kind, name, schema, opts})
+  end
+
+  def __embed__(module, kind, name, _schema, opts) do
+    macro = if kind == :one, do: "embeds_one", else: "embeds_many"
+
+    raise ArgumentError,
+          "expected `#{macro} name, schema, options` in #{inspect(module)} with a non-nil atom " <>
+            "name and a keyword list of options, got name #{inspect(name)} and options #{inspect(opts)}."
   end
 
   @doc false
@@ -389,7 +398,7 @@ defmodule Delimited.Schema do
   end
 
   @doc false
-  @spec ensure_schema!(module()) :: module()
+  @spec ensure_schema!(term()) :: module()
   def ensure_schema!(module) when is_atom(module) do
     Code.ensure_loaded(module)
 
@@ -400,6 +409,12 @@ defmodule Delimited.Schema do
             "expected a module that calls `use Delimited.Schema` and declares a " <>
               "`delimited_schema` block, got: #{inspect(module)}"
     end
+  end
+
+  def ensure_schema!(other) do
+    raise ArgumentError,
+          "expected a module that calls `use Delimited.Schema` and declares a " <>
+            "`delimited_schema` block, got: #{inspect(other)}"
   end
 
   @doc false

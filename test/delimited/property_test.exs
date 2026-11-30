@@ -121,6 +121,22 @@ defmodule Delimited.PropertyTest do
     end
   end
 
+  property "every accepted enum term survives dump followed by cast" do
+    check all(
+            count <- integer(1..5),
+            spellings <-
+              uniq_list_of(string(:printable, min_length: 1, max_length: 8), length: count)
+          ) do
+      terms = Enum.take([:a, :b, :c, :d, :e], count)
+      enum = Delimited.Type.validate!({:enum, Enum.zip(terms, spellings)})
+
+      for term <- terms do
+        assert {:ok, text} = Delimited.Type.dump(enum, term, [])
+        assert Delimited.Type.cast(enum, IO.iodata_to_binary(text), []) == {:ok, term}
+      end
+    end
+  end
+
   defp order do
     gen all(
           id <- one_of([nil, integer()]),

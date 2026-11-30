@@ -50,8 +50,9 @@ defmodule Delimited.Error do
 
   Environment:
 
-    * `:io_error` - opening, writing, or closing the file failed. `:operation`
-      identifies that operation, and `:detail` holds the POSIX reason.
+    * `:io_error` - opening, reading, writing, or closing the file failed.
+      `:operation` identifies that operation, and `:detail` holds the POSIX
+      reason.
   """
   @type reason ::
           :unterminated_quote
@@ -80,7 +81,7 @@ defmodule Delimited.Error do
           column: pos_integer() | nil,
           value: term(),
           detail: term(),
-          operation: :open | :write | :close | nil,
+          operation: :open | :read | :write | :close | nil,
           path: Path.t() | nil
         }
 
@@ -202,6 +203,11 @@ defmodule Delimited.Error do
   defp describe(%{reason: :io_error, operation: :open, detail: posix}) do
     "cannot open the file (#{inspect(posix)}: #{:file.format_error(posix)}). " <>
       "Check the path, the permissions, and that the parent directory exists."
+  end
+
+  defp describe(%{reason: :io_error, operation: :read, detail: posix}) do
+    "cannot read the file (#{inspect(posix)}: #{:file.format_error(posix)}). " <>
+      "Check the permissions and the storage device, then read the file again."
   end
 
   defp describe(%{reason: :io_error, operation: :write, detail: posix}) do

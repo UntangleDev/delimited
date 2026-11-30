@@ -78,6 +78,25 @@ defmodule Delimited.Fixed do
     {:ok, emit(state, strip_carriage_return(state.buffer), state.line, [])}
   end
 
+  # When the input ends while waiting for a possible UTF-8 byte order mark,
+  # those one or two bytes are record data. Frame them before checking whether a
+  # partial record remains.
+  def finish(%__MODULE__{bom_pending?: true} = state) do
+    {:ok, records, state} = frame(%{state | bom_pending?: false}, [])
+
+    case state.buffer do
+      "" ->
+        {:ok, records}
+
+      buffer ->
+        {:error,
+         Error.new(:record_too_short,
+           line: state.line,
+           detail: {state.record_length, byte_size(buffer)}
+         )}
+    end
+  end
+
   def finish(%__MODULE__{} = state) do
     {:error,
      Error.new(:record_too_short,

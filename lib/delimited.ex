@@ -115,10 +115,15 @@ defmodule Delimited do
 
     case File.open(path, @read_modes) do
       {:ok, device} ->
+        read_ref = make_ref()
+
         try do
           schema
-          |> Reader.stream(device_slices(device, path, dialect.chunk_size), dialect)
+          |> Reader.stream(device_slices(device, read_ref, dialect.chunk_size), dialect)
           |> collect(path)
+        catch
+          :throw, {^read_ref, posix} ->
+            {:error, [io_error(schema, path, :read, posix)]}
         after
           File.close(device)
         end
@@ -298,13 +303,13 @@ defmodule Delimited do
         end
       end)
 
-    Stream.concat([prelude!(fields, dialect)], encoded)
+    Stream.concat([prelude!(schema, fields, dialect)], encoded)
   end
 
-  defp prelude!(fields, dialect) do
+  defp prelude!(schema, fields, dialect) do
     case Writer.prelude(fields, dialect) do
       {:ok, iodata} -> iodata
-      {:error, error} -> raise error
+      {:error, error} -> raise %{error | schema: schema, line: 1}
     end
   end
 
@@ -338,7 +343,7 @@ defmodule Delimited do
   defp first_row_line(_dialect), do: 1
 
   defp write_rows(device, schema, shape, fields, rows, dialect, path) do
-    with {:ok, prelude} <- Writer.prelude(fields, dialect),
+    with {:ok, prelude} <- write_prelude(schema, fields, dialect, path),
          :ok <- binwrite(device, prelude, schema, path) do
       rows
       |> Stream.with_index(first_row_line(dialect))
@@ -348,12 +353,20 @@ defmodule Delimited do
     end
   end
 
+  defp write_prelude(schema, fields, dialect, path) do
+    case Writer.prelude(fields, dialect) do
+      {:ok, prelude} -> {:ok, prelude}
+      {:error, error} -> {:error, %{error | schema: schema, line: 1, path: path}}
+    end
+  end
+
   defp continue(:ok), do: {:cont, :ok}
   defp continue({:error, error}), do: {:halt, {:error, error}}
 
   defp write_row(device, schema, shape, row, line, dialect, path) do
-    with {:ok, iodata} <- Writer.row(schema, shape, row, line, dialect) do
-      binwrite(device, iodata, schema, path)
+    case Writer.row(schema, shape, row, line, dialect) do
+      {:ok, iodata} -> binwrite(device, iodata, schema, path)
+      {:error, error} -> {:error, put_path(error, path)}
     end
   end
 
@@ -388,12 +401,20 @@ defmodule Delimited do
     )
   end
 
-  defp device_slices(device, path, chunk_size) do
+  defp device_slices(device, read_ref, chunk_size) do
     Stream.resource(
       fn -> device end,
-      &read_slice(&1, path, chunk_size),
+      &read_device_slice(&1, read_ref, chunk_size),
       fn _device -> :ok end
     )
+  end
+
+  defp read_device_slice(device, read_ref, chunk_size) do
+    case IO.binread(device, chunk_size) do
+      :eof -> {:halt, device}
+      data when is_binary(data) -> {[data], device}
+      {:error, posix} -> throw({read_ref, posix})
+    end
   end
 
   defp read_slice(device, path, chunk_size) do

@@ -36,6 +36,19 @@ defmodule Delimited.SchemaTest do
       assert Delimited.headers(Product) == ["sku", "price"]
     end
 
+    test "defaults the field type to :string when omitted" do
+      defmodule DefaultString do
+        use Delimited.Schema
+
+        delimited_schema do
+          field(:name)
+        end
+      end
+
+      assert [%Field{name: :name, type: :string, header: "name"}] =
+               DefaultString.__delimited__(:fields)
+    end
+
     test "returns the declared dialect" do
       assert Delimited.dialect(Employee).delimiter == ?,
       assert Delimited.dialect(Product).delimiter == ?\t
@@ -239,6 +252,16 @@ defmodule Delimited.SchemaTest do
       assert_raise ArgumentError, ~r/expected a module that calls `use Delimited.Schema`/, fn ->
         Delimited.decode(URI, "a\n1\n")
       end
+
+      assert_raise ArgumentError, ~r/expected a module that calls `use Delimited.Schema`/, fn ->
+        Delimited.decode("Employee", "a\n1\n")
+      end
+    end
+  end
+
+  test "refuses nil as an embed name" do
+    assert_raise ArgumentError, ~r/non-nil atom name/, fn ->
+      Delimited.Schema.__embed__(__MODULE__, :one, nil, Delimited.Test.Address, [])
     end
   end
 end
